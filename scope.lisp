@@ -181,7 +181,9 @@ THUNK returned or signalled."
   name token
   (lock (sb-thread:make-mutex :name "scope"))
   (queue (sb-thread:make-waitqueue))
-  (tasks '())
+  (tasks '())          ; the live tasks: a task leaves when it ends
+  (spawned 0)          ; how many tasks it has started, for their default names
+  (exiting '())        ; threads of ended tasks that JOIN still waits for, until they are gone
   (live 0)             ; tasks in a live state (:running or :parked)
   (failure nil)        ; the first task that failed
   (state :open)        ; :open :grace :interrupted :stuck :closed
@@ -286,6 +288,12 @@ Returns only by a restart's transfer, or by a cancellation."
       (when (and (eq state :failed) (null (scope-failure scope)))
         (setf (scope-failure scope) task
               first t))
+      ;; An ended task leaves its scope, so a scope that lives long holds only
+      ;; its live tasks; whoever has the task object still reads its outcome.
+      ;; Its thread stays for JOIN to wait on until the thread is gone.
+      (setf (scope-tasks scope) (delete task (scope-tasks scope) :test #'eq)
+            (scope-exiting scope) (cons (task-thread task)
+                                        (delete-if-not #'sb-thread:thread-alive-p (scope-exiting scope))))
       (decf (scope-live scope))
       (sb-thread:condition-broadcast (scope-queue scope)))
     (when first (cancel (scope-token scope) (list :failed (task-name task))))))
@@ -349,10 +357,11 @@ only with the restarts its own code establishes."
         (error "scope ~a has ended; it takes no new task" (scope-name scope)))
       ;; Create the thread before recording the task so no half-born task (live
       ;; without a thread) is ever visible to JOIN or leaked if MAKE-THREAD fails.
-      (let ((task-name (or name (format nil "~a/~d" (or (scope-name scope) "scope") (length (scope-tasks scope))))))
+      (let ((task-name (or name (format nil "~a/~d" (or (scope-name scope) "scope") (scope-spawned scope)))))
         (setf (task-name task) task-name
               (task-thread task) (sb-thread:make-thread #'run-task :arguments (list task) :name task-name))
         (push task (scope-tasks scope))
+        (incf (scope-spawned scope))
         (incf (scope-live scope))))
     task))
 
@@ -410,8 +419,8 @@ SCOPE through :grace -> :interrupted -> :stuck -> :closed."
                  (:interrupt (mapc #'interrupt late))
                  (:stuck (signal 'stuck :scope scope :tasks late))))))
       (when cell (remove-waker token cell))))
-  (dolist (task (scope-tasks scope))
-    (when (task-thread task) (sb-thread:join-thread (task-thread task) :default nil))))
+  (dolist (thread (locked ((scope-lock scope)) (shiftf (scope-exiting scope) '())))
+    (sb-thread:join-thread thread :default nil)))
 
 (defun scope-outcome (scope)
   "The final outcome of a closed SCOPE: :failed, :timed-out, :outer-cancelled,

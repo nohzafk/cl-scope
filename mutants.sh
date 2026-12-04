@@ -55,6 +55,8 @@ mutant "JOIN ignores stuck :parked tasks" \
   's/\(member \(task-state task\) \x27\(:running :parked\)\)/(eq (task-state task) :running)/'
 mutant "*ON-PARK* is not inherited by spawned tasks" \
   's/\(adjoin \x27\*on-park\* \(adjoin \x27\*inherit\* \*inherit\*\)\)/(adjoin \x27*inherit* *inherit*)/'
+mutant "an ended task stays in its scope's list, with what it was started with" \
+  's/\(setf \(scope-tasks scope\) \(delete task \(scope-tasks scope\) :test #\x27eq\)/(setf (scope-tasks scope) (scope-tasks scope)/'
 
 [ $survived -eq 0 ] && echo "every mutant caught"
 exit $survived

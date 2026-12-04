@@ -223,7 +223,7 @@ git cl-scope https://github.com/nohzafk/cl-scope.git
 | `(sc:spawn fn &key name (scope *scope*) (restarts t))` | Start zero-arg `fn` in a new OS thread attached to `scope`; returns the `task`. Pass `:restarts nil` to omit the built-in `retry`, `give-up`, and `finish-with` restarts. |
 | `(sc:gather thunks &key name (on-failure :cancel) timeout)` | Run each zero-arg function in `thunks` concurrently in one scope and return a list of their first return values, in input order. |
 | `(sc:cancel-scope scope &optional (reason :asked))` | Cancel `scope` and all nested scopes. Returns `t` if this call triggered cancellation, `nil` if already cancelled. |
-| `(sc:scope-name scope)` / `(sc:scope-tasks scope)` | Access the scope's name and list of spawned tasks. |
+| `(sc:scope-name scope)` / `(sc:scope-tasks scope)` | Access the scope's name and list of live tasks. A task leaves the list when it ends, so a long-lived scope holds only what still runs; the task object `spawn` returned keeps its state, values and condition. |
 | `(sc:task-name task)` / `(sc:task-scope task)` / `(sc:task-thread task)` | Task metadata and underlying SBCL thread. |
 | `(sc:task-state task)` | Current state: `:running`, `:parked`, `:done`, `:failed`, or `:cancelled`. |
 | `(sc:task-values task)` | List of return values once `:done`. |
@@ -267,11 +267,11 @@ git cl-scope https://github.com/nohzafk/cl-scope.git
 
 ## Testing
 
-Run the full check suite (32 checks, ~6 seconds) or the mutation suite (11 mutants, ~2 minutes):
+Run the full check suite (33 checks, ~6 seconds) or the mutation suite (12 mutants, ~2 minutes):
 
 ```sh
 ./check.sh        # -v prints measured timings and diagnostics
-./mutants.sh      # removes 11 core behaviours one by one and verifies each fails a check
+./mutants.sh      # removes 12 core behaviours one by one and verifies each fails a check
 ```
 
 Or from Lisp via ASDF:
@@ -281,7 +281,7 @@ Or from Lisp via ASDF:
 ```
 
 The test suite (`test.lisp`) covers:
-- **S1–S13 (Scopes)**: join semantics, sibling cancellation on failure, body errors, nested inner-first unwind, timeouts, closed-scope rejection, `gather` ordering, `*inherit*`, 200 concurrent tasks, outer cancellation during `join` / pre-cancelled entry, direct `cancel-scope` during `join`, failed `spawn` cleanup, and cycle-safe REPL printing.
+- **S1–S14 (Scopes)**: join semantics, sibling cancellation on failure, body errors, nested inner-first unwind, timeouts, closed-scope rejection, `gather` ordering, `*inherit*`, 200 concurrent tasks, outer cancellation during `join` / pre-cancelled entry, direct `cancel-scope` during `join`, failed `spawn` cleanup, cycle-safe REPL printing, and a long-lived scope that keeps only its live tasks.
 - **W1–W8 (Cancellation)**: waking `pause`, `recv`, a child process and its process group, and a socket read (the last two through `call-with-waker`), grace-period interrupt fallback, `stuck` signalling under `without-interrupts`, `shielded` cleanup, and failing-waker isolation.
 - **P1–P10 (Parking)**: freezing a task while siblings finish, in-thread inspection with `ask`, live function redefinition + `retry`, `give-up`, scope timeout cancelling parked tasks, invalid restart diagnostics via `task-note`, multiple parked tasks, `:restarts nil`, interrupting a parked task stuck in `*on-park*`, and automatic inheritance of dynamically bound `*on-park*`.
 - **Thread leak check**: verifies every test returns with zero leaked SBCL threads.

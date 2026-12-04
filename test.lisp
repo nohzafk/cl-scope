@@ -231,6 +231,31 @@
              (search "active" (third printed)))
         (format nil "~s" printed))))
 
+(defvar *payload* nil)
+
+(defun spawn-short (scope)
+  "Spawn a task into SCOPE that carries a fresh *PAYLOAD* and ends at once; a weak pointer to the payload."
+  (let* ((payload (make-array 1000))
+         (*payload* payload)
+         (*inherit* (cons '*payload* *inherit*)))
+    (spawn (lambda () (length *payload*)) :scope scope)
+    (sb-ext:make-weak-pointer payload)))
+
+(deftest "S14"
+  (let ((n 200) (left nil) (kept nil) (names nil))
+    (with-scope (s :name "long")
+      (let ((weak (loop repeat n collect (spawn-short s))))
+        (loop repeat 500 while (scope-tasks s) do (sleep 0.01))
+        (setf left (length (scope-tasks s)))
+        (spawn (lambda () (pause 5)) :name nil)
+        (setf names (mapcar #'task-name (scope-tasks s)))
+        (cancel-scope s)
+        (sb-ext:gc :full t)
+        (setf kept (count-if #'sb-ext:weak-pointer-value weak))))
+    (ok "S14 a scope that lives long keeps only its live tasks: an ended task, and what it was started with, can be collected"
+        (and (eql left 0) (<= kept 2) (equal names (list (format nil "long/~d" n))))
+        (format nil "~d tasks left listed of ~d, ~d payloads still reachable, names ~s" left n kept names))))
+
 ;;; ---- W: which waits a cancellation ends ----
 
 (defun cancelled-after (seconds thunk &key (grace 1))
@@ -437,7 +462,7 @@ and its process group when it leads one."
         (and (equal r '(10 20 60 40 50))
              (eq (first seen) :parked)
              (subsetp '(use-value retry-with retry give-up finish-with) (second seen))
-             (equal (third seen) '(:done :done :done :done))
+             (null (third seen))
              (some (lambda (l) (search "FETCH" l)) (fourth seen))
              (loop for i in '(1 2 3 4 5 6) always (= 1 (gethash i *calls* 0))))
         (format nil "~s; seen while parked: ~s; calls ~s" r seen
