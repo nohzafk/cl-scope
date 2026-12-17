@@ -77,6 +77,23 @@ Instead of cancelling siblings and losing in-flight work on an unexpected error,
 
 `test.lisp` has two more: `run`, which kills a child process and its process group, and `read-line-from`, which shuts a socket down.
 
+### 4. Hold a scope across many calls (`open-scope` / `close-scope`)
+
+An owner that outlives a single call — a daemon, a session, a process service — keeps a scope of its own:
+
+```lisp
+(defvar *session-scope* (sc:open-scope :name "session"))
+
+(defun start-work (fn)
+  (sc:spawn fn :scope *session-scope*))     ; at any time, from any thread
+
+;; End the session: cancel its token with :closed, wait for its tasks as
+;; WITH-SCOPE would on exit (grace -> interrupt -> stuck), and drop the token.
+(sc:close-scope *session-scope*)
+```
+
+The scope's token hangs under `:parent` (`nil` by default) and never under the token of the thread that opened it, so cancelling that thread's scope leaves this one running.
+
 ---
 
 ## Core Concepts
@@ -99,6 +116,7 @@ Instead of cancelling siblings and losing in-flight work on an unexpected error,
 - **Closed on exit**: once a scope finishes joining, spawning into it signals an error. Calling `spawn` outside any scope is also an error.
 - **Body errors**: if the body of `with-scope` exits via a non-local transfer or error, all child tasks are cancelled and joined before the body's error propagates.
 - **Nesting**: scopes form a tree of cancellation tokens. Cancelling an outer scope cascades to all inner scopes; inner tasks unwind and finish before their parent task exits.
+- **Owner-held scopes**: `open-scope` returns a scope that is not tied to a dynamic extent: its token hangs under `:parent` (`nil` by default, never the token of the thread that opened it), and `spawn` with `:scope` puts tasks in it from any thread. `close-scope` ends it from outside any scope: it cancels the token with a reason (`:closed` by default), runs the same shutdown as `with-scope` on exit — grace, then interrupt, then `stuck` each grace period — and drops the token. It returns only once no task of the scope is live; a second close, or one in another thread at the same time, waits the same way and signals nothing.
 - **Dynamic bindings (`*inherit*`)**: spawned threads do not blindly copy all thread-local bindings. Only special variables listed in `sc:*inherit*` (plus `*inherit*` and `*on-park*`) are captured at `spawn` time and bound in the child thread.
 
 ### 2. Cooperative Cancellation
@@ -163,7 +181,7 @@ Once a scope enters `join`, it transitions monotonically through explicit shutdo
 ```mermaid
 stateDiagram-v2
     direction LR
-    [*] --> open : with-scope (checks enclosing token on entry)
+    [*] --> open : with-scope (checks enclosing token on entry) / open-scope
 
     open --> closed : live = 0
     open --> grace : token cancelled
@@ -182,7 +200,7 @@ stateDiagram-v2
 
 #### Scope Exit Outcome (`scope-outcome`)
 
-If the body of `with-scope` unwinds via an error, non-local transfer, or outer cancellation, the scope cancels its tasks (`:scope-exit`), joins them, and lets the unwind continue. Otherwise, once `join` closes the scope, its outcome is resolved exhaustively in priority order:
+If the body of `with-scope` unwinds via an error, non-local transfer, or outer cancellation, the scope cancels its tasks (`:scope-exit`), joins them, and lets the unwind continue. `close-scope` runs the same `join` from outside any dynamic extent: it cancels the token, joins, drops the token, and resolves no outcome — it returns `nil`. Otherwise, once `join` closes the scope, its outcome is resolved exhaustively in priority order:
 
 | Priority | Condition after `join` | Outcome | `with-scope` result |
 |---|---|---|---|
@@ -223,6 +241,8 @@ git cl-scope https://github.com/nohzafk/cl-scope.git
 | `(sc:spawn fn &key name (scope *scope*) (restarts t))` | Start zero-arg `fn` in a new OS thread attached to `scope`; returns the `task`. Pass `:restarts nil` to omit the built-in `retry`, `give-up`, and `finish-with` restarts. |
 | `(sc:gather thunks &key name (on-failure :cancel) timeout)` | Run each zero-arg function in `thunks` concurrently in one scope and return a list of their first return values, in input order. |
 | `(sc:cancel-scope scope &optional (reason :asked))` | Cancel `scope` and all nested scopes. Returns `t` if this call triggered cancellation, `nil` if already cancelled. |
+| `(sc:open-scope &key name (on-failure :cancel) (grace 1) parent)` | Open a scope held by its owner rather than by a dynamic extent: `spawn` into it with `:scope` from any thread, and end it with `close-scope`. Its token hangs under `parent` (another scope, or a token) — `nil` by default, never the token of the calling thread. `:name`, `:on-failure` and `:grace` are as for `with-scope`. |
+| `(sc:close-scope scope &optional (reason :closed))` | End a scope from any thread: cancel its token with `reason` unless it is cancelled already, wait for its tasks exactly as `with-scope` does on exit (grace → interrupt → stuck), and drop the token. Returns `nil`, once no task of `scope` is live. A second close, or one in another thread at the same time, waits the same way and signals nothing; `spawn` into the scope after it is an error. |
 | `(sc:scope-name scope)` / `(sc:scope-tasks scope)` | Access the scope's name and list of live tasks. A task leaves the list when it ends, so a long-lived scope holds only what still runs; the task object `spawn` returned keeps its state, values and condition. |
 | `(sc:task-name task)` / `(sc:task-scope task)` / `(sc:task-thread task)` | Task metadata and underlying SBCL thread. |
 | `(sc:task-state task)` | Current state: `:running`, `:parked`, `:done`, `:failed`, or `:cancelled`. |
@@ -267,11 +287,11 @@ git cl-scope https://github.com/nohzafk/cl-scope.git
 
 ## Testing
 
-Run the full check suite (33 checks, ~6 seconds) or the mutation suite (12 mutants, ~2 minutes):
+Run the full check suite (40 checks, ~9 seconds) or the mutation suite (19 mutants, ~6 minutes):
 
 ```sh
 ./check.sh        # -v prints measured timings and diagnostics
-./mutants.sh      # removes 12 core behaviours one by one and verifies each fails a check
+./mutants.sh      # removes 19 core behaviours one by one and verifies each fails a check
 ```
 
 Or from Lisp via ASDF:
@@ -281,7 +301,7 @@ Or from Lisp via ASDF:
 ```
 
 The test suite (`test.lisp`) covers:
-- **S1–S14 (Scopes)**: join semantics, sibling cancellation on failure, body errors, nested inner-first unwind, timeouts, closed-scope rejection, `gather` ordering, `*inherit*`, 200 concurrent tasks, outer cancellation during `join` / pre-cancelled entry, direct `cancel-scope` during `join`, failed `spawn` cleanup, cycle-safe REPL printing, and a long-lived scope that keeps only its live tasks.
+- **S1–S21 (Scopes)**: join semantics, sibling cancellation on failure, body errors, nested inner-first unwind, timeouts, closed-scope rejection, `gather` ordering, `*inherit*`, 200 concurrent tasks, outer cancellation during `join` / pre-cancelled entry, direct `cancel-scope` during `join`, failed `spawn` cleanup, cycle-safe REPL printing, a long-lived scope that keeps only its live tasks, and owner-held scopes (`open-scope` / `close-scope`): waking `pause` and `recv` with the given reason, not hanging under the opener's scope, closing twice and from two threads at once, `:parent`, spawning during and after close, and grace-period escalation.
 - **W1–W8 (Cancellation)**: waking `pause`, `recv`, a child process and its process group, and a socket read (the last two through `call-with-waker`), grace-period interrupt fallback, `stuck` signalling under `without-interrupts`, `shielded` cleanup, and failing-waker isolation.
 - **P1–P10 (Parking)**: freezing a task while siblings finish, in-thread inspection with `ask`, live function redefinition + `retry`, `give-up`, scope timeout cancelling parked tasks, invalid restart diagnostics via `task-note`, multiple parked tasks, `:restarts nil`, interrupting a parked task stuck in `*on-park*`, and automatic inheritance of dynamically bound `*on-park*`.
 - **Thread leak check**: verifies every test returns with zero leaked SBCL threads.

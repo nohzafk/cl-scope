@@ -7,7 +7,7 @@
 (defpackage #:cl-scope
   (:nicknames #:sc)
   (:use #:cl)
-  (:export #:with-scope #:spawn #:gather #:cancel-scope
+  (:export #:with-scope #:spawn #:gather #:cancel-scope #:open-scope #:close-scope
            #:cancelled #:cancelled-reason #:task-error #:task-error-task #:task-error-condition
            #:timed-out #:stuck #:stuck-tasks
            #:check #:shielded #:call-with-waker #:wait-on
@@ -187,6 +187,7 @@ THUNK returned or signalled."
   (live 0)             ; tasks in a live state (:running or :parked)
   (failure nil)        ; the first task that failed
   (state :open)        ; :open :grace :interrupted :stuck :closed
+  (deadline nil)       ; when the shutdown phase under way ends: every joiner reads it
   (on-failure :cancel) ; :cancel, or :park
   (timeout nil)
   (grace 1))
@@ -378,13 +379,14 @@ only with the restarts its own code establishes."
 
 (defun join (scope)
   "Wait until every task of SCOPE has finished. Once cancelled, transitions
-SCOPE through :grace -> :interrupted -> :stuck -> :closed."
+SCOPE through :grace -> :interrupted -> :stuck -> :closed. Any number of
+threads may join at once: the phase under way and its deadline belong to
+SCOPE, so one thread escalates it and the others read the same deadline."
   (let* ((token (scope-token scope))
          (lock (scope-lock scope))
          (queue (scope-queue scope))
          (grace (scope-grace scope))
-         (cell (add-waker token (lambda () (locked (lock) (sb-thread:condition-broadcast queue)))))
-         (deadline nil))
+         (cell (add-waker token (lambda () (locked (lock) (sb-thread:condition-broadcast queue))))))
     (unwind-protect
          (loop
            (let ((action nil) (late '()))
@@ -396,22 +398,22 @@ SCOPE through :grace -> :interrupted -> :stuck -> :closed."
                  (:open
                   (if (token-reason token)
                       (setf (scope-state scope) :grace
-                            deadline (+ (now) grace))
+                            (scope-deadline scope) (+ (now) grace))
                       (sb-thread:condition-wait queue lock)))
                  (:grace
-                  (let ((left (- deadline (now))))
+                  (let ((left (- (scope-deadline scope) (now))))
                     (if (plusp left)
                         (sb-thread:condition-wait queue lock :timeout (float left 1d0))
                         (setf (scope-state scope) :interrupted
-                              deadline (+ (now) grace)
+                              (scope-deadline scope) (+ (now) grace)
                               action :interrupt
                               late (live-tasks scope)))))
                  ((:interrupted :stuck)
-                  (let ((left (- deadline (now))))
+                  (let ((left (- (scope-deadline scope) (now))))
                     (if (plusp left)
                         (sb-thread:condition-wait queue lock :timeout (float left 1d0))
                         (setf (scope-state scope) :stuck
-                              deadline (+ (now) grace)
+                              (scope-deadline scope) (+ (now) grace)
                               action :stuck
                               late (live-tasks scope)))))))
              (when late
@@ -484,6 +486,34 @@ and signals TIMED-OUT. :grace is how long a cancelled task has to reach a wait."
 
 (defun cancel-scope (scope &optional (reason :asked))
   (cancel (scope-token scope) reason))
+
+(defun open-scope (&key name (on-failure :cancel) (grace 1) parent)
+  "A scope that belongs to its owner rather than to a dynamic extent: SPAWN
+into it with :scope from any thread, and end it with CLOSE-SCOPE. Its token
+hangs under PARENT, another scope or a token, nil by default — never under
+the token of the thread that opens it, so cancelling the scope that thread
+runs in leaves this one running. :name, :on-failure and :grace are as for
+WITH-SCOPE."
+  (let ((token (make-token (typecase parent
+                             (null nil)
+                             (scope (scope-token parent))
+                             (t parent)))))
+    (%make-scope :name name :token token :on-failure on-failure :grace grace)))
+
+(defun close-scope (scope &optional (reason :closed))
+  "End SCOPE, from any thread: cancel its token with REASON unless it is
+cancelled already, wait for its tasks as WITH-SCOPE does on exit — :grace,
+then an interrupt, then STUCK every grace period — and let its token go, so
+no parent it hangs under holds it. Returns nil, once no task of SCOPE is
+live. A second CLOSE-SCOPE, or one in another thread at the same time, waits
+the same way and signals nothing; SPAWN into SCOPE after it is an error."
+  (let ((token (scope-token scope)))
+    (unwind-protect
+         (let ((*joining* t))
+           (cancel token reason)
+           (join scope))
+      (drop-token token)))
+  nil)
 
 (defun gather (thunks &key name (on-failure :cancel) timeout)
   "Call each of THUNKS as a task of one scope; their first values, in order."

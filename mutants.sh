@@ -57,6 +57,20 @@ mutant "*ON-PARK* is not inherited by spawned tasks" \
   's/\(adjoin \x27\*on-park\* \(adjoin \x27\*inherit\* \*inherit\*\)\)/(adjoin \x27*inherit* *inherit*)/'
 mutant "an ended task stays in its scope's list, with what it was started with" \
   's/\(setf \(scope-tasks scope\) \(delete task \(scope-tasks scope\) :test #\x27eq\)/(setf (scope-tasks scope) (scope-tasks scope)/'
+mutant "OPEN-SCOPE hangs its token under the scope its opener runs in" \
+  's/\(null nil\)/(null *token*)/'
+mutant "CLOSE-SCOPE does not cancel the scope's token" \
+  's/\(cancel token reason\)\n\s*\(join scope\)\)/(progn token)\n           (join scope))/'
+mutant "CLOSE-SCOPE cancels with :closed whatever reason it was given" \
+  's/\(cancel token reason\)/(cancel token :closed)/'
+mutant "CLOSE-SCOPE returns before the tasks of the scope have ended" \
+  's/\(cancel token reason\)\n\s*\(join scope\)\)/(cancel token reason))/'
+mutant "a second CLOSE-SCOPE returns before the tasks have ended" \
+  's/\(cancel token reason\)\n\s*\(join scope\)\)/(when (cancel token reason) (join scope)))/'
+mutant "CLOSE-SCOPE leaves its token hanging in its parent" \
+  's/\(drop-token token\)\)\)\n  nil\)/(progn token)))\n  nil)/'
+mutant "SPAWN into a closed scope takes the task" \
+  's/\(when \(eq \(scope-state scope\) :closed\)/(when nil/'
 
 [ $survived -eq 0 ] && echo "every mutant caught"
 exit $survived

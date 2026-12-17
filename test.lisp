@@ -256,6 +256,99 @@
         (and (eql left 0) (<= kept 2) (equal names (list (format nil "long/~d" n))))
         (format nil "~d tasks left listed of ~d, ~d payloads still reachable, names ~s" left n kept names))))
 
+(deftest "S15"
+  (let* ((s (open-scope :name "closing" :grace 1))
+         (sleeper (spawn (lambda () (unwind-protect (pause 30) (shielded (pause 0.2))))
+                         :scope s :name "sleeper"))
+         (waiter (spawn (lambda () (recv (make-chan))) :scope s :name "waiter"))
+         (told (spawn (lambda () (handler-case (pause 30) (cancelled (c) (cancelled-reason c))))
+                      :scope s :name "told"))
+         (took (ms (close-scope s :done))))
+    (ok "S15 CLOSE-SCOPE ends a task blocked in PAUSE and one in RECV well within the grace period, with the reason it was given, and returns only once they have ended"
+        (and (<= 150 took 500) (null (scope-tasks s))
+             (eq (task-state sleeper) :cancelled) (eq (task-state waiter) :cancelled)
+             (equal (task-values told) '(:done)))
+        (format nil "~d ms, sleeper ~a, waiter ~a, reason seen ~s"
+                took (task-state sleeper) (task-state waiter) (task-values told)))))
+
+(deftest "S16"
+  (let (scratch first later)
+    (with-scope (opener :grace 0.3)
+      (setf scratch (open-scope :name "owner")
+            first (spawn (lambda () (pause 0.2) :ran) :scope scratch))
+      (cancel-scope opener :stop))
+    ;; The opener's scope is gone; the opened one hangs under nothing, so SPAWN still works from another thread.
+    (setf later (sb-thread:join-thread
+                 (sb-thread:make-thread (lambda () (spawn (lambda () :still-open) :scope scratch)))))
+    (loop repeat 200 while (some (lambda (task) (member (task-state task) '(:running :parked)))
+                                 (list first later))
+          do (sleep 0.01))
+    (ok "S16 an opened scope is not a child of the scope its opener runs in: that scope's cancellation, and its exit, leave it running"
+        (and (eq (task-state first) :done) (equal (task-values first) '(:ran))
+             (eq (task-state later) :done) (equal (task-values later) '(:still-open)))
+        (format nil "~a ~s, ~a ~s" (task-state first) (task-values first)
+                (task-state later) (task-values later)))
+    (close-scope scratch)))
+
+(deftest "S17"
+  (let* ((s (open-scope :name "twice" :grace 1))
+         (task (spawn (lambda () (unwind-protect (pause 30) (shielded (pause 0.2)))) :scope s))
+         (first (ms (close-scope s)))
+         (second (ms (close-scope s :again))))
+    (ok "S17 closing a scope twice: the first CLOSE-SCOPE waits for its task, the second returns at once and signals nothing"
+        (and (<= 150 first 500) (< second 100) (null (scope-tasks s)) (eq (task-state task) :cancelled))
+        (format nil "first ~d ms, second ~d ms, task ~a" first second (task-state task)))))
+
+(deftest "S18"
+  (let* ((s (open-scope :name "raced" :grace 1))
+         (task (spawn (lambda () (unwind-protect (pause 30) (shielded (pause 0.3)))) :scope s))
+         (seen (let ((closers (loop repeat 2 collect
+                                    (sb-thread:make-thread (lambda () (close-scope s) (scope-tasks s))))))
+                 (mapcar #'sb-thread:join-thread closers))))
+    (ok "S18 two threads closing one scope at once both return only once no task of it is live, and neither signals"
+        (and (every #'null seen) (eq (task-state task) :cancelled) (null (scope-tasks s)))
+        (format nil "tasks seen at the two returns: ~s, task ~a" seen (task-state task)))))
+
+(deftest "S19"
+  (let* ((parent (open-scope :name "parent"))
+         (child (open-scope :name "child" :parent parent))
+         (task (spawn (lambda () (pause 30)) :scope child))
+         (held (length (sc::token-children (sc::scope-token parent))))
+         (released (progn (close-scope child) (length (sc::token-children (sc::scope-token parent)))))
+         (other (open-scope :name "other" :parent parent))
+         (tail (spawn (lambda () (pause 30)) :scope other)))
+    (cancel-scope parent :stop)
+    (loop repeat 200 while (member (task-state tail) '(:running :parked)) do (sleep 0.01))
+    (ok "S19 :parent hangs an opened scope under another scope's token, whose cancellation reaches it; CLOSE-SCOPE drops it from the parent again"
+        (and (eql held 1) (eql released 0) (eq (task-state task) :cancelled) (eq (task-state tail) :cancelled))
+        (format nil "children ~d, after close ~d, child task ~a, other task ~a"
+                held released (task-state task) (task-state tail)))
+    (close-scope other)
+    (close-scope parent)))
+
+(deftest "S20"
+  (let* ((s (open-scope :name "spawning" :grace 1))
+         (linger (spawn (lambda () (unwind-protect (pause 30) (shielded (pause 0.5))))
+                        :scope s :name "linger"))
+         (closer (sb-thread:make-thread (lambda () (close-scope s))))
+         (late nil) (after nil))
+    (loop repeat 50 while (null (sc::token-reason (sc::scope-token s))) do (sleep 0.01))
+    (setf late (spawn (lambda () (pause 5) :ran) :scope s :name "late"))
+    (sb-thread:join-thread closer)
+    (setf after (caught (spawn (lambda () 1) :scope s)))
+    (ok "S20 a task spawned while its scope is closing starts with a cancelled token, and SPAWN into the scope after CLOSE-SCOPE is an error"
+        (and (eq (task-state late) :cancelled) (eq (task-state linger) :cancelled)
+             (typep after 'error) (search "has ended" (princ-to-string after)))
+        (format nil "late ~a, linger ~a, after ~a" (task-state late) (task-state linger) after))))
+
+(deftest "S21"
+  (let* ((s (open-scope :name "deaf" :grace 0.2))
+         (task (spawn (lambda () (sleep 30)) :scope s :name "sleeper"))
+         (took (ms (close-scope s))))
+    (ok "S21 CLOSE-SCOPE escalates like WITH-SCOPE: a task that reaches no wait of ours is interrupted one grace period after the cancellation"
+        (and (<= 150 took 700) (eq (task-state task) :cancelled))
+        (format nil "grace 200 ms: ~d ms, task ~a" took (task-state task)))))
+
 ;;; ---- W: which waits a cancellation ends ----
 
 (defun cancelled-after (seconds thunk &key (grace 1))
