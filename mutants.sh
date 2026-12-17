@@ -35,6 +35,10 @@ mutant() {
 
 mutant "a failed task does not cancel its scope" \
   's/\(when first \(cancel \(scope-token scope\)/(when nil (cancel (scope-token scope)/'
+mutant ":isolate records a failure and cancels the scope" \
+  's/\(not \(eq \(scope-on-failure scope\) :isolate\)\)/t/'
+mutant "an unknown :on-failure mode is taken for :cancel" \
+  's/\(member mode \x27\(:cancel :park :isolate\)\)/t/'
 mutant "an error never parks" \
   's/\(when \(and \(eq \(scope-on-failure scope\) :park\) \(typep c \x27error\)\)/(when nil/'
 mutant "a task spawned with :restarts nil offers RETRY all the same" \

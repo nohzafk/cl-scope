@@ -6,6 +6,7 @@ Structured concurrency for SBCL on native OS threads — with **cooperative canc
 - **No leaked threads**: every task belongs to a lexical scope that joins all child tasks before exiting.
 - **Clean cancellation**: cancellations wake blocked waits (sleeps, channels, and any blocking call you wrap with `call-with-waker`) via wakers instead of blindly interrupting threads.
 - **Park & recover in place**: with `:on-failure :park`, a failing task freezes on its real call stack instead of unwinding, letting another thread inspect its live state (`ask`), hot-redefine broken code, and resume it via Common Lisp restarts (`answer`).
+- **Isolated failures**: with `:on-failure :isolate`, a failing task ends `:failed` on its own — its condition and report kept on the task — while the scope's token stays live and its siblings run to completion.
 
 Package: `cl-scope` (nickname: `sc`). SBCL only.
 
@@ -94,6 +95,26 @@ An owner that outlives a single call — a daemon, a session, a process service 
 
 The scope's token hangs under `:parent` (`nil` by default) and never under the token of the thread that opened it, so cancelling that thread's scope leaves this one running.
 
+### 5. Let one failing task leave the scope running (`:on-failure :isolate`)
+
+An owner scope serves many tasks; one of them failing must not take the others, or the owner, down with it:
+
+```lisp
+(defvar *session-scope* (sc:open-scope :name "session" :on-failure :isolate))
+
+;; A task whose code signals an error ends :failed, with its condition and report
+;; on the task; the token is not cancelled, the siblings finish, and the scope
+;; keeps taking tasks until CLOSE-SCOPE.
+(let ((task (sc:spawn (lambda () (handle-request req)) :scope *session-scope*)))
+  ;; Whoever holds the task reads its outcome: no TASK-ERROR is signalled here.
+  (when (eq (sc:task-state task) :failed)
+    (log-failure (sc:task-condition task) (sc:task-report task))))
+
+(sc:close-scope *session-scope*)   ; ends it as any other scope
+```
+
+The library logs nothing itself: an owner that wants to hear about a failure wraps the task's function in its own `handler-bind`. A `with-scope` or `gather` with `:on-failure :isolate` returns its body's (or its tasks') values as if no task had failed.
+
 ---
 
 ## Core Concepts
@@ -106,9 +127,11 @@ The scope's token hangs under `:parent` (`nil` by default) and never under the t
    └── task C (signals an ERROR)
         ├── :on-failure :cancel (default)
         │     └─► cancels scope token ─► wakes A, B, B1 ─► joins all ─► signals TASK-ERROR
-        └── :on-failure :park
-              └─► freezes C on its real stack (A & B keep running)
-                  └─► supervisor inspects via ASK / resumes via ANSWER (restart)
+        ├── :on-failure :park
+        │     └─► freezes C on its real stack (A & B keep running)
+        │         └─► supervisor inspects via ASK / resumes via ANSWER (restart)
+        └── :on-failure :isolate
+              └─► C ends :failed alone (A & B keep running) ─► scope returns as if it had not failed
 ```
 
 ### 1. Scopes and Lifetime
@@ -145,7 +168,15 @@ When a scope is created with `:on-failure :park`:
 - **Bad answers stay safe**: passing an unknown restart name, wrong arguments, or invoking a restart that returns without transferring control leaves the task `:parked` and records the reason in `(sc:task-note task)`.
 - **Scope cancellation wins**: if the scope is cancelled or times out while a task is parked, the parked task is woken and unwound cleanly.
 
-### 4. State Machines
+### 4. Failure Isolation (`:on-failure :isolate`)
+When a scope is created with `:on-failure :isolate`:
+
+- A task whose code signals an error ends `:failed`, with its condition (`task-condition`) and trimmed stack (`task-report`) recorded on the task exactly as under `:cancel`.
+- The scope's token is **not** cancelled: sibling tasks keep running to completion, and `spawn` keeps accepting tasks until the scope ends.
+- **No scope failure is recorded**: `scope-outcome` sees a scope as if no task had failed, so `with-scope` returns the body's values (no `task-error` at exit) and `open-scope`'s `close-scope` closes it normally. A `:timeout`, `cancel-scope` or outer cancellation still cancels the scope as usual.
+- **Observation is the holder's**: whoever holds the `task` reads `task-state`, `task-condition` and `task-report`, or waits for its OS thread. The library has no logging hook — wrap the task's function in your own `handler-bind` to log or report the failure.
+
+### 5. State Machines
 
 `cl-scope` models task execution, scope shutdown, and scope exit resolution as explicit state machines.
 
@@ -165,7 +196,7 @@ stateDiagram-v2
     }
 
     running --> done : normal return / finish-with
-    running --> failed : error (:cancel) / non-error serious-condition / give-up
+    running --> failed : error (:cancel, :isolate) / non-error serious-condition / give-up
     running --> cancelled : sc:cancelled
     parked --> cancelled : scope cancelled or timed out
 
@@ -210,6 +241,8 @@ If the body of `with-scope` unwinds via an error, non-local transfer, or outer c
 | 4 | Token cancelled by this scope's `:timeout` | `:timed-out` | Signals `sc:timed-out` |
 | 5 | Token cancelled directly on this scope (`cancel-scope`) | `:cancelled` | Returns `nil` |
 
+Under `:on-failure :isolate` a failed task is never recorded as the scope's failure, so priority 1 never applies: the outcome is whatever the token says (row 2 unless the scope was cancelled for another reason).
+
 ---
 
 ## Installation & Loading
@@ -237,11 +270,11 @@ git cl-scope https://github.com/nohzafk/cl-scope.git
 
 | Symbol | Description |
 |---|---|
-| `(sc:with-scope (var &key name (on-failure :cancel) timeout (grace 1)) &body body)` | Run `body` with `var` bound to a new scope. Joins all spawned tasks before returning `body`'s values (or `nil` if cancelled directly on this scope). `:on-failure` is `:cancel` or `:park`. `:timeout` is in seconds. `:grace` is seconds before interrupting uncooperative tasks. |
+| `(sc:with-scope (var &key name (on-failure :cancel) timeout (grace 1)) &body body)` | Run `body` with `var` bound to a new scope. Joins all spawned tasks before returning `body`'s values (or `nil` if cancelled directly on this scope). `:on-failure` is `:cancel`, `:park` or `:isolate`; any other value is an error. `:timeout` is in seconds. `:grace` is seconds before interrupting uncooperative tasks. |
 | `(sc:spawn fn &key name (scope *scope*) (restarts t))` | Start zero-arg `fn` in a new OS thread attached to `scope`; returns the `task`. Pass `:restarts nil` to omit the built-in `retry`, `give-up`, and `finish-with` restarts. |
 | `(sc:gather thunks &key name (on-failure :cancel) timeout)` | Run each zero-arg function in `thunks` concurrently in one scope and return a list of their first return values, in input order. |
 | `(sc:cancel-scope scope &optional (reason :asked))` | Cancel `scope` and all nested scopes. Returns `t` if this call triggered cancellation, `nil` if already cancelled. |
-| `(sc:open-scope &key name (on-failure :cancel) (grace 1) parent)` | Open a scope held by its owner rather than by a dynamic extent: `spawn` into it with `:scope` from any thread, and end it with `close-scope`. Its token hangs under `parent` (another scope, or a token) — `nil` by default, never the token of the calling thread. `:name`, `:on-failure` and `:grace` are as for `with-scope`. |
+| `(sc:open-scope &key name (on-failure :cancel) (grace 1) parent)` | Open a scope held by its owner rather than by a dynamic extent: `spawn` into it with `:scope` from any thread, and end it with `close-scope`. Its token hangs under `parent` (another scope, or a token) — `nil` by default, never the token of the calling thread. `:name`, `:on-failure` and `:grace` are as for `with-scope`; an owner that must outlive a failing task passes `:on-failure :isolate`. |
 | `(sc:close-scope scope &optional (reason :closed))` | End a scope from any thread: cancel its token with `reason` unless it is cancelled already, wait for its tasks exactly as `with-scope` does on exit (grace → interrupt → stuck), and drop the token. Returns `nil`, once no task of `scope` is live. A second close, or one in another thread at the same time, waits the same way and signals nothing; `spawn` into the scope after it is an error. |
 | `(sc:scope-name scope)` / `(sc:scope-tasks scope)` | Access the scope's name and list of live tasks. A task leaves the list when it ends, so a long-lived scope holds only what still runs; the task object `spawn` returned keeps its state, values and condition. |
 | `(sc:task-name task)` / `(sc:task-scope task)` / `(sc:task-thread task)` | Task metadata and underlying SBCL thread. |
@@ -287,11 +320,11 @@ git cl-scope https://github.com/nohzafk/cl-scope.git
 
 ## Testing
 
-Run the full check suite (40 checks, ~9 seconds) or the mutation suite (19 mutants, ~6 minutes):
+Run the full check suite (44 checks, ~9 seconds) or the mutation suite (21 mutants, ~6 minutes):
 
 ```sh
 ./check.sh        # -v prints measured timings and diagnostics
-./mutants.sh      # removes 19 core behaviours one by one and verifies each fails a check
+./mutants.sh      # removes 21 core behaviours one by one and verifies each fails a check
 ```
 
 Or from Lisp via ASDF:
@@ -301,7 +334,7 @@ Or from Lisp via ASDF:
 ```
 
 The test suite (`test.lisp`) covers:
-- **S1–S21 (Scopes)**: join semantics, sibling cancellation on failure, body errors, nested inner-first unwind, timeouts, closed-scope rejection, `gather` ordering, `*inherit*`, 200 concurrent tasks, outer cancellation during `join` / pre-cancelled entry, direct `cancel-scope` during `join`, failed `spawn` cleanup, cycle-safe REPL printing, a long-lived scope that keeps only its live tasks, and owner-held scopes (`open-scope` / `close-scope`): waking `pause` and `recv` with the given reason, not hanging under the opener's scope, closing twice and from two threads at once, `:parent`, spawning during and after close, and grace-period escalation.
+- **S1–S25 (Scopes)**: join semantics, sibling cancellation on failure, body errors, nested inner-first unwind, timeouts, closed-scope rejection, `gather` ordering, `*inherit*`, 200 concurrent tasks, outer cancellation during `join` / pre-cancelled entry, direct `cancel-scope` during `join`, failed `spawn` cleanup, cycle-safe REPL printing, a long-lived scope that keeps only its live tasks, and owner-held scopes (`open-scope` / `close-scope`): waking `pause` and `recv` with the given reason, not hanging under the opener's scope, closing twice and from two threads at once, `:parent`, spawning during and after close, grace-period escalation, `:on-failure :isolate` (a failing task leaves its waiting sibling and its scope running, an opened scope keeps taking tasks after a failure, `gather` keeps the other results), and rejection of an unknown `:on-failure` mode.
 - **W1–W8 (Cancellation)**: waking `pause`, `recv`, a child process and its process group, and a socket read (the last two through `call-with-waker`), grace-period interrupt fallback, `stuck` signalling under `without-interrupts`, `shielded` cleanup, and failing-waker isolation.
 - **P1–P10 (Parking)**: freezing a task while siblings finish, in-thread inspection with `ask`, live function redefinition + `retry`, `give-up`, scope timeout cancelling parked tasks, invalid restart diagnostics via `task-note`, multiple parked tasks, `:restarts nil`, interrupting a parked task stuck in `*on-park*`, and automatic inheritance of dynamically bound `*on-park*`.
 - **Thread leak check**: verifies every test returns with zero leaked SBCL threads.

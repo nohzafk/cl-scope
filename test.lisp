@@ -349,6 +349,72 @@
         (and (<= 150 took 700) (eq (task-state task) :cancelled))
         (format nil "grace 200 ms: ~d ms, task ~a" took (task-state task)))))
 
+(deftest "S22"
+  (let* ((go (make-chan)) (ready (make-chan))
+         (sibling nil) (bad nil) (s nil) (failure :unset) (reason :unset) (c nil) (r :unset)
+         (took (ms (setf c (caught
+                             (setf r (with-scope (scope :on-failure :isolate)
+                                       (setf s scope
+                                             sibling (spawn (lambda () (send ready t) (recv go) :sibling-ran)
+                                                            :name "sibling"))
+                                       (recv ready)
+                                       (setf bad (spawn (lambda () (explode 22)) :name "bad"))
+                                       (loop repeat 300 while (member (task-state bad) '(:running :parked))
+                                             do (sleep 0.01))
+                                       ;; BAD has ended while its sibling still waits.
+                                       (setf failure (sc::scope-failure s)
+                                             reason (sc::token-reason (sc::scope-token s)))
+                                       (send go :go)
+                                       :body-value)))))))
+    (ok "S22 under :isolate a failing task ends :failed with its condition and report, its waiting sibling goes on to finish, and WITH-SCOPE returns the body's values"
+        (and (null c) (eq r :body-value) (null failure) (null reason) (< took 600)
+             (eq (task-state bad) :failed)
+             (search "boom 22" (princ-to-string (task-condition bad)))
+             (some (lambda (l) (search "EXPLODE" l)) (task-report bad))
+             (eq (task-state sibling) :done) (equal (task-values sibling) '(:sibling-ran)))
+        (format nil "~d ms, ~a, body ~s, failure ~s, token ~s, bad ~a (~a), sibling ~a ~s"
+                took c r failure reason (task-state bad) (task-condition bad)
+                (task-state sibling) (task-values sibling)))))
+
+(deftest "S23"
+  (let* ((s (open-scope :name "durable" :on-failure :isolate))
+         (bad (spawn (lambda () (explode 23)) :scope s :name "bad"))
+         (failure :unset) (reason :unset) (late nil) (c nil))
+    (loop repeat 300 while (member (task-state bad) '(:running :parked)) do (sleep 0.01))
+    (setf failure (sc::scope-failure s)
+          reason (sc::token-reason (sc::scope-token s))
+          late (spawn (lambda () (pause 0.05) :late-ran) :scope s :name "late"))
+    (loop repeat 300 while (member (task-state late) '(:running :parked)) do (sleep 0.01))
+    (setf c (caught (close-scope s :done)))
+    (ok "S23 an opened scope with :isolate records no failure and takes a new task after one fails; CLOSE-SCOPE then ends it as usual"
+        (and (null failure) (null reason) (null c)
+             (eq (task-state bad) :failed) (typep (task-condition bad) 'error)
+             (eq (task-state late) :done) (equal (task-values late) '(:late-ran))
+             (null (scope-tasks s)) (eq (sc::token-reason (sc::scope-token s)) :done))
+        (format nil "failure ~s, token ~s, close ~a, bad ~a ~a, late ~a ~s"
+                failure reason c (task-state bad) (task-condition bad)
+                (task-state late) (task-values late)))))
+
+(deftest "S24"
+  (let* ((c nil) (r :unset))
+    (setf c (caught (setf r (gather (list (lambda () (pause 0.05) :one)
+                                          (lambda () (explode 24))
+                                          (lambda () :three))
+                                    :on-failure :isolate))))
+    (ok "S24 GATHER takes :on-failure :isolate: the failing task's value is NIL, the others' are kept in order, and no TASK-ERROR is signalled"
+        (and (null c) (equal r '(:one nil :three)))
+        (format nil "~a, ~s" c r))))
+
+(deftest "S25"
+  (let* ((c (caught (with-scope (s :on-failure :bogus) :body)))
+         (d (caught (open-scope :on-failure :canceled)))
+         (e (caught (gather (list (lambda () :ok)) :on-failure :isolat))))
+    (ok "S25 an :on-failure mode that is not :cancel, :park or :isolate is an error, in WITH-SCOPE, OPEN-SCOPE and GATHER"
+        (and (typep c 'error) (search "not an :on-failure mode" (princ-to-string c))
+             (typep d 'error) (search "not an :on-failure mode" (princ-to-string d))
+             (typep e 'error) (search "not an :on-failure mode" (princ-to-string e)))
+        (format nil "~a | ~a | ~a" c d e))))
+
 ;;; ---- W: which waits a cancellation ends ----
 
 (defun cancelled-after (seconds thunk &key (grace 1))

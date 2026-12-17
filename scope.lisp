@@ -1,8 +1,8 @@
 ;;; Structured concurrency on SBCL's native threads: a scope starts tasks, each
 ;;; in a thread, and does not end while one of them lives. A task is cancelled
-;;; where it waits, not where it happens to be; a task that fails either
-;;; cancels its scope or parks with its stack, to be answered with a restart
-;;; from another thread.
+;;; where it waits, not where it happens to be; a task that fails cancels its
+;;; scope, parks with its stack to be answered with a restart from another
+;;; thread, or, where the scope isolates failures, ends :failed alone.
 
 (defpackage #:cl-scope
   (:nicknames #:sc)
@@ -188,7 +188,7 @@ THUNK returned or signalled."
   (failure nil)        ; the first task that failed
   (state :open)        ; :open :grace :interrupted :stuck :closed
   (deadline nil)       ; when the shutdown phase under way ends: every joiner reads it
-  (on-failure :cancel) ; :cancel, or :park
+  (on-failure :cancel) ; :cancel, :park, or :isolate
   (timeout nil)
   (grace 1))
 
@@ -286,7 +286,10 @@ Returns only by a restart's transfer, or by a cancellation."
   (let ((scope (task-scope task)) (first nil))
     (locked ((scope-lock scope))
       (setf (task-state task) state)
-      (when (and (eq state :failed) (null (scope-failure scope)))
+      ;; A scope that isolates failures records none: the task keeps its state,
+      ;; condition and report, and the scope goes on as if it had ended :done.
+      (when (and (eq state :failed) (null (scope-failure scope))
+                 (not (eq (scope-on-failure scope) :isolate)))
         (setf (scope-failure scope) task
               first t))
       ;; An ended task leaves its scope, so a scope that lives long holds only
@@ -334,7 +337,7 @@ Returns only by a restart's transfer, or by a cancellation."
                          :report "Run the task again from its start."
                          (setf (task-condition task) nil))
                        (give-up ()
-                         :report "End the task as failed; its scope is cancelled."
+                         :report "End the task as failed; its scope is cancelled unless it isolates failures."
                          (return-from run))
                        (finish-with (&rest values)
                          :report "End the task with these values."
@@ -436,7 +439,14 @@ SCOPE, so one thread escalates it and the others read the same deadline."
           ((and (eq reason :timeout) (scope-timeout scope)) :timed-out)
           (t :cancelled))))
 
+(defun check-on-failure (mode)
+  "Signal an error unless MODE is one of a scope's ways with a failed task."
+  (unless (member mode '(:cancel :park :isolate))
+    (error "~s is not an :on-failure mode: :cancel, :park, or :isolate" mode))
+  mode)
+
 (defun call-with-scope (fn &key name (on-failure :cancel) timeout (grace 1))
+  (check-on-failure on-failure)
   (check *token*)
   (let* ((token (make-token *token*))
          (scope (%make-scope :name name :token token :on-failure on-failure :timeout timeout :grace grace))
@@ -479,8 +489,11 @@ SCOPE, so one thread escalates it and the others read the same deadline."
 spawned in it has finished. :on-failure :cancel (the default): the first task
 that fails cancels the others, and TASK-ERROR is signalled here. :on-failure
 :park: a task whose code signals an error stops there, with its stack, until
-ANSWER gives it a restart; the others go on. :timeout seconds cancels the scope
-and signals TIMED-OUT. :grace is how long a cancelled task has to reach a wait."
+ANSWER gives it a restart; the others go on. :on-failure :isolate: a task that
+fails ends :failed, with its condition and report on the task, and the scope
+goes on as if it had not: its token is not cancelled and it records no
+failure. :timeout seconds cancels the scope and signals TIMED-OUT. :grace is
+how long a cancelled task has to reach a wait."
   (declare (ignore name on-failure timeout grace))
   `(call-with-scope (lambda (,var) (declare (ignorable ,var)) ,@body) ,@options))
 
@@ -493,7 +506,9 @@ into it with :scope from any thread, and end it with CLOSE-SCOPE. Its token
 hangs under PARENT, another scope or a token, nil by default — never under
 the token of the thread that opens it, so cancelling the scope that thread
 runs in leaves this one running. :name, :on-failure and :grace are as for
-WITH-SCOPE."
+WITH-SCOPE; an owner that must outlive a failing task opens its scope with
+:on-failure :isolate."
+  (check-on-failure on-failure)
   (let ((token (make-token (typecase parent
                              (null nil)
                              (scope (scope-token parent))
